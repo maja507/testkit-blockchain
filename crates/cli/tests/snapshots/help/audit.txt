@@ -10,6 +10,8 @@ Parses every .rs file under PATH and reports these patterns:
     same function
   - a persistent()/temporary() `get` whose result is unwrapped
     directly, which panics when the entry is missing
+  - a checked_ arithmetic call (add, sub, mul, div, rem, pow) on an
+    integer binding, used as a statement so its result is discarded
 
 Each function is checked against its own body; functions nested in it
 are checked separately, so each finding is reported once. Use --rule
@@ -62,6 +64,7 @@ Options:
           - unchecked-i128-arithmetic: Raw `+ - * /` on an i128 value
           - missing-ttl-bump:          A persistent/temporary storage read with no extend_ttl
           - unchecked-storage-unwrap:  A persistent/temporary storage get unwrapped directly
+          - unused-checked-arithmetic: A checked_ arithmetic result discarded as a statement
 
   -v, --verbose
           Print extra diagnostics (commands run, files scanned) to stderr
@@ -75,6 +78,7 @@ Options:
           - unchecked-i128-arithmetic: Raw `+ - * /` on an i128 value
           - missing-ttl-bump:          A persistent/temporary storage read with no extend_ttl
           - unchecked-storage-unwrap:  A persistent/temporary storage get unwrapped directly
+          - unused-checked-arithmetic: A checked_ arithmetic result discarded as a statement
 
       --include <GLOB>
           Audit only .rs files matching this glob (repeatable, or

@@ -96,14 +96,17 @@ pub enum Rule {
     MissingTtlBump,
     /// A persistent/temporary storage get unwrapped directly
     UncheckedStorageUnwrap,
+    /// A checked_ arithmetic result discarded as a statement
+    UnusedCheckedArithmetic,
 }
 
 impl Rule {
-    const ALL: [Rule; 4] = [
+    const ALL: [Rule; 5] = [
         Rule::MissingRequireAuth,
         Rule::UncheckedI128Arithmetic,
         Rule::MissingTtlBump,
         Rule::UncheckedStorageUnwrap,
+        Rule::UnusedCheckedArithmetic,
     ];
 
     /// The rule ID used in findings and accepted by --rule/--exclude-rule.
@@ -113,6 +116,7 @@ impl Rule {
             Rule::UncheckedI128Arithmetic => "unchecked-i128-arithmetic",
             Rule::MissingTtlBump => "missing-ttl-bump",
             Rule::UncheckedStorageUnwrap => "unchecked-storage-unwrap",
+            Rule::UnusedCheckedArithmetic => "unused-checked-arithmetic",
         }
     }
 }
@@ -888,6 +892,7 @@ impl<'ast> Visit<'ast> for FunctionVisitor<'_> {
         self.audit_function(&node.sig, &node.block, line, false, suppressed);
         self.audit_i128_arithmetic(&node.sig, &node.block);
         self.audit_storage_unwraps(&node.block);
+        self.audit_unused_checked_arithmetic(&node.sig, &node.block);
         // Continues into nested items, which are audited as their own functions
         visit::visit_item_fn(self, node);
     }
@@ -917,6 +922,7 @@ impl<'ast> Visit<'ast> for FunctionVisitor<'_> {
         self.audit_function(&node.sig, &node.block, line, entry_point, suppressed);
         self.audit_i128_arithmetic(&node.sig, &node.block);
         self.audit_storage_unwraps(&node.block);
+        self.audit_unused_checked_arithmetic(&node.sig, &node.block);
         visit::visit_impl_item_fn(self, node);
     }
 }
@@ -1394,6 +1400,129 @@ impl<'ast> Visit<'ast> for StorageUnwrapVisitor<'_> {
     }
 }
 
+// ---- #642: discarded checked arithmetic results ------------------------
+
+impl FunctionVisitor<'_> {
+    /// Rule 5 (#642): a checked arithmetic call on a known integer binding,
+    /// used as a statement so its Option result is discarded. Known integer
+    /// bindings are parameters and `let`s with an integer type (or an alias
+    /// of i128), or with an integer literal as their initializer. Other
+    /// receivers are not checked.
+    fn audit_unused_checked_arithmetic(&mut self, sig: &Signature, body: &syn::Block) {
+        if !self.runs(Rule::UnusedCheckedArithmetic) {
+            return;
+        }
+        let mut integer_bindings: HashSet<String> = HashSet::new();
+        for arg in &sig.inputs {
+            if let FnArg::Typed(pat_type) = arg {
+                if type_is_integer(&pat_type.ty, self.i128_aliases) {
+                    extract_pat_idents(&pat_type.pat, &mut integer_bindings);
+                }
+            }
+        }
+
+        let mut visitor = UnusedCheckedVisitor {
+            path: self.path.clone(),
+            fn_name: sig.ident.to_string(),
+            integer_bindings,
+            i128_aliases: self.i128_aliases,
+            findings: self.findings,
+        };
+        visitor.visit_block(body);
+    }
+}
+
+/// Visitor for rule 5 (#642). Nested items are skipped, since each function
+/// is audited against its own body.
+struct UnusedCheckedVisitor<'a> {
+    path: String,
+    fn_name: String,
+    integer_bindings: HashSet<String>,
+    i128_aliases: &'a HashSet<String>,
+    findings: &'a mut Vec<Finding>,
+}
+
+impl<'ast> Visit<'ast> for UnusedCheckedVisitor<'_> {
+    fn visit_item(&mut self, _node: &'ast Item) {}
+
+    fn visit_local(&mut self, node: &'ast Local) {
+        let mut is_integer = false;
+        if let Pat::Type(pat_type) = &node.pat {
+            if type_is_integer(&pat_type.ty, self.i128_aliases) {
+                is_integer = true;
+            }
+        }
+        if let Some(init) = &node.init {
+            if matches!(&*init.expr, Expr::Lit(lit) if matches!(&lit.lit, syn::Lit::Int(_))) {
+                is_integer = true;
+            }
+        }
+        if is_integer {
+            extract_pat_idents(&node.pat, &mut self.integer_bindings);
+        }
+        visit::visit_local(self, node);
+    }
+
+    fn visit_stmt(&mut self, node: &'ast syn::Stmt) {
+        // `expr;` drops the value. A tail expression, `let`, `return` or an
+        // operand of another expression keeps it, so only this shape is flagged.
+        if let syn::Stmt::Expr(Expr::MethodCall(call), Some(_)) = node {
+            let checked = matches!(
+                call.method.to_string().as_str(),
+                "checked_add"
+                    | "checked_sub"
+                    | "checked_mul"
+                    | "checked_div"
+                    | "checked_rem"
+                    | "checked_pow"
+            );
+            let on_integer = match &*call.receiver {
+                Expr::Path(p) => p
+                    .path
+                    .get_ident()
+                    .is_some_and(|ident| self.integer_bindings.contains(&ident.to_string())),
+                _ => false,
+            };
+            if checked && on_integer {
+                self.findings.push(Finding {
+                    file: self.path.clone(),
+                    line: call.method.span().start().line,
+                    rule: Rule::UnusedCheckedArithmetic.id(),
+                    severity: "warning",
+                    message: format!(
+                        "fn {} discards the result of {}; an overflow would go unnoticed, \
+                         so assign it or match on the Option",
+                        self.fn_name, call.method
+                    ),
+                });
+            }
+        }
+        visit::visit_stmt(self, node);
+    }
+}
+
+/// Whether a type is a primitive integer or an alias of i128 (see
+/// [`type_is_i128`]). References are looked through, as in the other type
+/// checks.
+fn type_is_integer(ty: &Type, aliases: &HashSet<String>) -> bool {
+    match ty {
+        Type::Reference(r) => type_is_integer(&r.elem, aliases),
+        Type::Group(g) => type_is_integer(&g.elem, aliases),
+        Type::Paren(p) => type_is_integer(&p.elem, aliases),
+        Type::Path(p) => {
+            type_is_i128(ty, aliases)
+                || p.path.segments.last().is_some_and(|seg| {
+                    [
+                        "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64",
+                        "u128", "usize",
+                    ]
+                    .contains(&seg.ident.to_string().as_str())
+                })
+        }
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1749,7 +1878,12 @@ pub fn outer(env: Env, owner: Address) {
         );
         assert_eq!(
             selected_rules(&[], &[UncheckedI128Arithmetic]).unwrap(),
-            vec![MissingRequireAuth, MissingTtlBump, UncheckedStorageUnwrap]
+            vec![
+                MissingRequireAuth,
+                MissingTtlBump,
+                UncheckedStorageUnwrap,
+                UnusedCheckedArithmetic
+            ]
         );
         assert_eq!(
             selected_rules(&[MissingTtlBump, MissingTtlBump], &[]).unwrap(),
@@ -2447,6 +2581,41 @@ fn f(env: Env, map: Map<u32, i128>, opt: Option<i128>) -> i128 {
         assert_eq!(
             all,
             vec![("missing-ttl-bump", 4), ("unchecked-storage-unwrap", 5)]
+        );
+    }
+
+    // ---- #642: discarded checked arithmetic results --------------------
+
+    #[test]
+    fn discarded_checked_arithmetic_on_an_integer_binding_is_reported() {
+        let src = "type Balance = i128;\nfn f(a: u32, b: Balance) -> Option<u32> {\n    a.checked_add(b);\n    let s = a.checked_add(b);\n    let t: u32 = 7;\n    t.checked_sub(1);\n    let k = 3;\n    k.checked_mul(2);\n    a.checked_add(b).unwrap();\n    b.checked_rem(2);\n    a.checked_add(b)\n}\n";
+        let expected = vec![
+            ("unused-checked-arithmetic", 3),
+            ("unused-checked-arithmetic", 6),
+            ("unused-checked-arithmetic", 8),
+            ("unused-checked-arithmetic", 10),
+        ];
+        assert_eq!(rules_of(src, &[Rule::UnusedCheckedArithmetic]), expected);
+        // Only this rule can fire on this source, so the full rule set agrees
+        assert_eq!(rules_of(src, &Rule::ALL), expected);
+
+        // Receivers that are not known integers are not checked
+        let non_integer = "fn g(v: Vec<u32>, x: Foo) {\n    v.checked_add(1);\n    x.checked_sub(1);\n}\n";
+        assert_eq!(
+            rules_of(non_integer, &[Rule::UnusedCheckedArithmetic]),
+            Vec::<(&'static str, usize)>::new()
+        );
+
+        // A nested function is audited for its own bindings, once
+        let nested = "fn outer(a: u32) {\n    fn inner(b: u32) {\n        b.checked_add(1);\n    }\n    a.checked_add(1);\n}\n";
+        let mut found = rules_of(nested, &[Rule::UnusedCheckedArithmetic]);
+        found.sort();
+        assert_eq!(
+            found,
+            vec![
+                ("unused-checked-arithmetic", 3),
+                ("unused-checked-arithmetic", 5),
+            ]
         );
     }
 }

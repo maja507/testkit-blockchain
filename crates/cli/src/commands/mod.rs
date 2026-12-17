@@ -90,6 +90,8 @@ pub enum Commands {
     ///     same function
     ///   - a persistent()/temporary() `get` whose result is unwrapped
     ///     directly, which panics when the entry is missing
+    ///   - a checked_ arithmetic call (add, sub, mul, div, rem, pow) on an
+    ///     integer binding, used as a statement so its result is discarded
     ///
     /// Each function is checked against its own body; functions nested in it
     /// are checked separately, so each finding is reported once. Use --rule
