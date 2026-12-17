@@ -94,13 +94,16 @@ pub enum Rule {
     UncheckedI128Arithmetic,
     /// A persistent/temporary storage read with no extend_ttl
     MissingTtlBump,
+    /// A persistent/temporary storage get unwrapped directly
+    UncheckedStorageUnwrap,
 }
 
 impl Rule {
-    const ALL: [Rule; 3] = [
+    const ALL: [Rule; 4] = [
         Rule::MissingRequireAuth,
         Rule::UncheckedI128Arithmetic,
         Rule::MissingTtlBump,
+        Rule::UncheckedStorageUnwrap,
     ];
 
     /// The rule ID used in findings and accepted by --rule/--exclude-rule.
@@ -109,6 +112,7 @@ impl Rule {
             Rule::MissingRequireAuth => "missing-require-auth",
             Rule::UncheckedI128Arithmetic => "unchecked-i128-arithmetic",
             Rule::MissingTtlBump => "missing-ttl-bump",
+            Rule::UncheckedStorageUnwrap => "unchecked-storage-unwrap",
         }
     }
 }
@@ -883,6 +887,7 @@ impl<'ast> Visit<'ast> for FunctionVisitor<'_> {
         let suppressed = has_auth_suppression(&node.attrs);
         self.audit_function(&node.sig, &node.block, line, false, suppressed);
         self.audit_i128_arithmetic(&node.sig, &node.block);
+        self.audit_storage_unwraps(&node.block);
         // Continues into nested items, which are audited as their own functions
         visit::visit_item_fn(self, node);
     }
@@ -911,6 +916,7 @@ impl<'ast> Visit<'ast> for FunctionVisitor<'_> {
         let suppressed = self.contract_impl_suppressed || has_auth_suppression(&node.attrs);
         self.audit_function(&node.sig, &node.block, line, entry_point, suppressed);
         self.audit_i128_arithmetic(&node.sig, &node.block);
+        self.audit_storage_unwraps(&node.block);
         visit::visit_impl_item_fn(self, node);
     }
 }
@@ -1333,6 +1339,61 @@ impl<'ast> Visit<'ast> for StorageAccessVisitor {
     }
 }
 
+// ---- #641: direct unwrap of a storage get result ----------------------
+
+impl FunctionVisitor<'_> {
+    /// Rule 4 (#641): a persistent or temporary storage `get` unwrapped
+    /// directly, which panics when the entry is missing. Only that direct
+    /// chain is matched. A read stored in a binding first, `unwrap_or*`
+    /// fallbacks, and `unwrap` on an Option from anywhere else stay clean.
+    fn audit_storage_unwraps(&mut self, body: &syn::Block) {
+        if !self.runs(Rule::UncheckedStorageUnwrap) {
+            return;
+        }
+        let mut visitor = StorageUnwrapVisitor {
+            path: self.path.clone(),
+            findings: self.findings,
+        };
+        visitor.visit_block(body);
+    }
+}
+
+/// Visitor for rule 4 (#641). Nested items are skipped, since each function
+/// is audited against its own body.
+struct StorageUnwrapVisitor<'a> {
+    path: String,
+    findings: &'a mut Vec<Finding>,
+}
+
+impl<'ast> Visit<'ast> for StorageUnwrapVisitor<'_> {
+    fn visit_item(&mut self, _node: &'ast Item) {}
+
+    fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+        if node.method == "unwrap" {
+            if let Expr::MethodCall(get) = &*node.receiver {
+                if get.method == "get" {
+                    if let Expr::MethodCall(storage) = &*get.receiver {
+                        if storage.method == "persistent" || storage.method == "temporary" {
+                            self.findings.push(Finding {
+                                file: self.path.clone(),
+                                line: node.method.span().start().line,
+                                rule: Rule::UncheckedStorageUnwrap.id(),
+                                severity: "warning",
+                                message: format!(
+                                    "unwraps a {} storage get result directly; a missing entry \
+                                     panics, so match on the Option instead",
+                                    storage.method
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        visit::visit_expr_method_call(self, node);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1688,7 +1749,7 @@ pub fn outer(env: Env, owner: Address) {
         );
         assert_eq!(
             selected_rules(&[], &[UncheckedI128Arithmetic]).unwrap(),
-            vec![MissingRequireAuth, MissingTtlBump]
+            vec![MissingRequireAuth, MissingTtlBump, UncheckedStorageUnwrap]
         );
         assert_eq!(
             selected_rules(&[MissingTtlBump, MissingTtlBump], &[]).unwrap(),
@@ -2342,5 +2403,50 @@ impl Contract {
 }
 "#;
         assert_eq!(auth_findings(src), vec![8, 9, 10, 11, 12, 13, 14]);
+    }
+
+    // ---- #641: direct unwrap of a storage get result -------------------
+
+    #[test]
+    fn direct_storage_get_unwraps_are_reported_at_the_unwrap_line_only() {
+        let direct = "fn f(env: Env) -> i128 {\n    let a = env\n        .storage()\n        .temporary()\n        .get(&K)\n        .unwrap();\n    env.storage().persistent().get::<_, i128>(&K).unwrap()\n}\n";
+        assert_eq!(
+            rules_of(direct, &[Rule::UncheckedStorageUnwrap]),
+            vec![
+                ("unchecked-storage-unwrap", 6),
+                ("unchecked-storage-unwrap", 7),
+            ]
+        );
+
+        // Fallbacks, a read held in a binding first, and unrelated Options
+        let clean = r#"
+fn f(env: Env, map: Map<u32, i128>, opt: Option<i128>) -> i128 {
+    let a = env.storage().persistent().get::<_, i128>(&K).unwrap_or(0);
+    let b = env.storage().temporary().get::<_, i128>(&K).unwrap_or_default();
+    let c = map.get(&1).unwrap();
+    let d = opt.unwrap();
+    let stored = env.storage().persistent().get::<_, i128>(&K);
+    let e = stored.unwrap();
+    a + b + c + d + e
+}
+"#;
+        assert_eq!(
+            rules_of(clean, &[Rule::UncheckedStorageUnwrap]),
+            Vec::<(&'static str, usize)>::new()
+        );
+
+        // A nested function's unwrap is reported once, for that function only,
+        // and the rule runs only when selected
+        let nested = "#[contractimpl]\nimpl C {\npub fn f(env: Env) -> i128 {\n    fn g(env: Env) -> i128 {\n        env.storage().temporary().get(&K).unwrap()\n    }\n    g(env)\n}\n}\n";
+        assert_eq!(
+            rules_of(nested, &[Rule::UncheckedStorageUnwrap]),
+            vec![("unchecked-storage-unwrap", 5)]
+        );
+        let mut all = rules_of(nested, &Rule::ALL);
+        all.sort();
+        assert_eq!(
+            all,
+            vec![("missing-ttl-bump", 4), ("unchecked-storage-unwrap", 5)]
+        );
     }
 }
