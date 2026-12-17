@@ -152,7 +152,7 @@ fn pay(
 
     assert!(output.status.success(), "stdout: {stdout}");
     assert!(
-        stdout.contains("<stdin>:6: [warning] unchecked-i128-arithmetic"),
+        stdout.contains("<stdin>:6:9: [warning] unchecked-i128-arithmetic"),
         "the operator is on line 6: {stdout}"
     );
 }

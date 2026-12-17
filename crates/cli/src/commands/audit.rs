@@ -3,7 +3,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use clap::{Args, ValueEnum};
-use proc_macro2::Span;
+use proc_macro2::{LineColumn, Span};
 use syn::visit::{self, Visit};
 use syn::{
     Attribute, BinOp, Expr, FnArg, ImplItemFn, Item, ItemFn, ItemImpl, Local, Pat, Signature, Type,
@@ -314,6 +314,8 @@ struct Finding {
     /// See [`finding_path`].
     file: String,
     line: usize,
+    /// One-based column of the operator, for arithmetic findings (#638)
+    column: Option<usize>,
     rule: &'static str,
     severity: &'static str,
     message: String,
@@ -445,8 +447,9 @@ pub fn run(args: AuditArgs, out: Output) -> Result<AuditStatus, CliError> {
         out.note(format!("audit: no findings.{skipped_note} {DISCLAIMER}"));
     } else {
         for finding in &findings {
+            let column = finding.column.map(|c| format!(":{c}")).unwrap_or_default();
             println!(
-                "{}:{}: [{}] {}: {}",
+                "{}:{}{column}: [{}] {}: {}",
                 finding.file, finding.line, finding.severity, finding.rule, finding.message
             );
         }
@@ -538,7 +541,7 @@ fn collect_sources(root: &Path, filter: &PathFilter) -> Result<Collection, CliEr
 /// [`AUDIT_JSON_SCHEMA_VERSION`]:
 ///
 /// ```json
-/// {"schema_version":1,"disclaimer":"...","rules":["missing-require-auth","unchecked-i128-arithmetic","missing-ttl-bump"],"skipped":[{"file":"src/gen.rs","line":3,"column":5,"message":"..."}],"finding_count":1,"findings":[{"file":"src/lib.rs","line":7,"severity":"warning","rule":"missing-require-auth","message":"..."}]}
+/// {"schema_version":1,"disclaimer":"...","rules":["missing-require-auth","unchecked-i128-arithmetic","missing-ttl-bump"],"skipped":[{"file":"src/gen.rs","line":3,"column":5,"message":"..."}],"finding_count":1,"findings":[{"file":"src/lib.rs","line":7,"column":null,"severity":"warning","rule":"missing-require-auth","message":"..."}]}
 /// ```
 ///
 /// `rules` lists the rules that ran (see `--rule`/`--exclude-rule`) and
@@ -549,9 +552,10 @@ fn render_json(findings: &[Finding], skipped: &[Skipped], rules: &[Rule]) -> Str
         .iter()
         .map(|finding| {
             format!(
-                "{{\"file\":{},\"line\":{},\"severity\":{},\"rule\":{},\"message\":{}}}",
+                "{{\"file\":{},\"line\":{},\"column\":{},\"severity\":{},\"rule\":{},\"message\":{}}}",
                 json_string(&finding.file),
                 finding.line,
+                finding.column.map_or("null".to_string(), |column| column.to_string()),
                 json_string(finding.severity),
                 json_string(finding.rule),
                 json_string(&finding.message),
@@ -986,6 +990,7 @@ impl FunctionVisitor<'_> {
         self.findings.push(Finding {
             file: self.path.clone(),
             line,
+            column: None,
             rule,
             severity,
             message,
@@ -1053,10 +1058,10 @@ fn fn_line(sig: &Signature) -> usize {
     sig.fn_token.span.start().line
 }
 
-/// The 1-based line of an arithmetic operator, which is where arithmetic
-/// findings point. Read from the operator's own span (#153), not from a
-/// token stream.
-fn op_line(op: &BinOp) -> usize {
+/// The start of an arithmetic operator, which is where arithmetic findings
+/// point: its 1-based line, and (#638) its column. Read from the operator's
+/// own span (#153), not from a token stream.
+fn op_start(op: &BinOp) -> LineColumn {
     let span = match op {
         BinOp::Add(token) => token.spans[0],
         BinOp::Sub(token) => token.spans[0],
@@ -1065,7 +1070,7 @@ fn op_line(op: &BinOp) -> usize {
         // `is_arithmetic` admits only the four operators above.
         _ => Span::call_site(),
     };
-    span.start().line
+    span.start()
 }
 
 /// Rule 2 uses a dedicated AST walk (rather than a text search) because
@@ -1115,9 +1120,12 @@ impl<'ast> Visit<'ast> for I128ArithmeticVisitor<'_> {
         }
         let whole = Expr::Binary(node.clone());
         if self.arithmetic_touches_i128(&whole) {
+            let start = op_start(&node.op);
             self.findings.push(Finding {
                 file: self.path.clone(),
-                line: op_line(&node.op),
+                line: start.line,
+                // proc-macro2 columns are 0-based; findings count from 1.
+                column: Some(start.column + 1),
                 rule: Rule::UncheckedI128Arithmetic.id(),
                 severity: "warning",
                 message: format!(
@@ -1349,6 +1357,7 @@ mod tests {
         let findings = vec![Finding {
             file: "src/lib.rs".to_string(),
             line: 7,
+            column: None,
             rule: "missing-require-auth",
             severity: "warning",
             message: "fn pay takes Address parameter(s) [\"from\"]".to_string(),
@@ -1498,6 +1507,35 @@ fn pay(
             .map(|finding| finding.line)
             .collect();
         assert_eq!(lines, vec![6, 8], "{findings:?}");
+    }
+
+    #[test]
+    fn arithmetic_findings_report_the_operator_line_and_column() {
+        // Two expressions on one line get distinct columns (0-based 14 and 29).
+        let same_line = "fn f(a: i128, b: i128) {\n    let x = a + b; let y = a * b;\n}\n";
+        let mut findings = Vec::new();
+        audit_source(
+            same_line,
+            "test.rs",
+            &[Rule::UncheckedI128Arithmetic],
+            &mut findings,
+            &mut Vec::new(),
+        );
+        let positions: Vec<_> = findings.iter().map(|f| (f.line, f.column)).collect();
+        assert_eq!(positions, vec![(2, Some(15)), (2, Some(30))], "{findings:?}");
+
+        // A multiline expression reports the operator's own line and column.
+        let multiline = "fn pay(\n    amount: i128,\n) {\n    let first = amount\n        + 1;\n}\n";
+        let mut findings = Vec::new();
+        audit_source(
+            multiline,
+            "test.rs",
+            &[Rule::UncheckedI128Arithmetic],
+            &mut findings,
+            &mut Vec::new(),
+        );
+        let positions: Vec<_> = findings.iter().map(|f| (f.line, f.column)).collect();
+        assert_eq!(positions, vec![(5, Some(9))], "{findings:?}");
     }
 
     #[test]
