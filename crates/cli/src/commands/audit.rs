@@ -6,8 +6,8 @@ use clap::{Args, ValueEnum};
 use proc_macro2::{LineColumn, Span};
 use syn::visit::{self, Visit};
 use syn::{
-    Attribute, BinOp, Expr, FnArg, ImplItemFn, Item, ItemFn, ItemImpl, Local, Pat, Signature, Type,
-    Visibility,
+    Attribute, BinOp, Block, Expr, FnArg, ImplItemFn, Item, ItemFn, ItemImpl, Local, Pat,
+    Signature, Type, Visibility,
 };
 use walkdir::{self, WalkDir};
 
@@ -968,6 +968,7 @@ impl FunctionVisitor<'_> {
         let mut storage_visitor = StorageAccessVisitor {
             storage_type: None,
             has_extend_ttl: false,
+            handles: HashMap::new(),
         };
         storage_visitor.visit_block(body);
 
@@ -1315,29 +1316,89 @@ impl RequireAuthVisitor<'_> {
 struct StorageAccessVisitor {
     storage_type: Option<&'static str>,
     has_extend_ttl: bool,
+    /// Locals in scope bound to `.persistent()` or `.temporary()`, by name,
+    /// with the storage kind they read from (#640)
+    handles: HashMap<String, &'static str>,
 }
 
 impl<'ast> Visit<'ast> for StorageAccessVisitor {
     // A nested function's storage access is reported for that function only
     fn visit_item(&mut self, _node: &'ast Item) {}
 
+    // A local handle is in scope only until the end of the block declaring it
+    fn visit_block(&mut self, node: &'ast Block) {
+        let outer = self.handles.clone();
+        visit::visit_block(self, node);
+        self.handles = outer;
+    }
+
+    fn visit_local(&mut self, node: &'ast Local) {
+        // The initializer is evaluated before the new binding takes effect
+        visit::visit_local(self, node);
+        // Any binding of a name, even to an unrelated value, shadows a handle
+        let mut bound = HashSet::new();
+        extract_pat_idents(&node.pat, &mut bound);
+        for name in &bound {
+            self.handles.remove(name);
+        }
+        let kind = node
+            .init
+            .as_ref()
+            .and_then(|init| storage_handle_kind(&init.expr));
+        if let (Some(name), Some(kind)) = (single_binding_name(&node.pat), kind) {
+            self.handles.insert(name, kind);
+        }
+    }
+
     fn visit_expr(&mut self, node: &'ast Expr) {
         if let Expr::MethodCall(mc) = node {
             if mc.method == "extend_ttl" {
                 self.has_extend_ttl = true;
             }
-            // Check for .persistent().get() or .temporary().get() chain
-            if mc.method == "get" {
-                if let Expr::MethodCall(storage_call) = &*mc.receiver {
-                    if storage_call.method == "persistent" && self.storage_type.is_none() {
-                        self.storage_type = Some("persistent");
-                    } else if storage_call.method == "temporary" && self.storage_type.is_none() {
-                        self.storage_type = Some("temporary");
-                    }
-                }
+            // A `get` on .persistent() or .temporary(), directly or through a handle
+            if mc.method == "get" && self.storage_type.is_none() {
+                self.storage_type = read_storage_kind(&mc.receiver, &self.handles);
             }
         }
         visit::visit_expr(self, node);
+    }
+}
+
+/// The storage kind an expression is when it is `.persistent()` or
+/// `.temporary()`, looking through parentheses, groups and borrows (#640).
+fn storage_handle_kind(expr: &Expr) -> Option<&'static str> {
+    match expr {
+        Expr::MethodCall(call) if call.method == "persistent" => Some("persistent"),
+        Expr::MethodCall(call) if call.method == "temporary" => Some("temporary"),
+        Expr::Paren(p) => storage_handle_kind(&p.expr),
+        Expr::Group(g) => storage_handle_kind(&g.expr),
+        Expr::Reference(r) => storage_handle_kind(&r.expr),
+        _ => None,
+    }
+}
+
+/// The storage kind a `get` receiver reads from: a `.persistent()` or
+/// `.temporary()` call, or a local handle bound to one in scope (#640).
+fn read_storage_kind(
+    receiver: &Expr,
+    handles: &HashMap<String, &'static str>,
+) -> Option<&'static str> {
+    if let Expr::Path(path) = receiver {
+        return path
+            .path
+            .get_ident()
+            .and_then(|ident| handles.get(&ident.to_string()).copied());
+    }
+    storage_handle_kind(receiver)
+}
+
+/// The name a `let` binds when its pattern is a single identifier, with or
+/// without a type annotation.
+fn single_binding_name(pat: &Pat) -> Option<String> {
+    match pat {
+        Pat::Ident(ident) => Some(ident.ident.to_string()),
+        Pat::Type(pat_type) => single_binding_name(&pat_type.pat),
+        _ => None,
     }
 }
 
@@ -2034,6 +2095,36 @@ impl Vault {
         assert_eq!(
             rules_of(src, &[Rule::MissingTtlBump]),
             vec![("missing-ttl-bump", 1)]
+        );
+    }
+
+    // ---- #640: storage reads through a local handle ---------------------
+
+    #[test]
+    fn storage_reads_through_a_local_handle_keep_their_storage_kind() {
+        let src = "fn read(env: Env) {\n    let store = env.storage().temporary();\n    let v = store.get(&k);\n}\n";
+        let mut findings = Vec::new();
+        audit_source(src, "test.rs", &[Rule::MissingTtlBump], &mut findings, &mut Vec::new());
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!((findings[0].line, findings[0].rule), (1, "missing-ttl-bump"));
+        assert!(findings[0].message.contains("from temporary storage"), "{findings:?}");
+    }
+
+    #[test]
+    fn a_handle_shadowed_by_an_unrelated_value_stops_being_tracked() {
+        let src = "fn read(env: Env) {\n    let store = env.storage().persistent();\n    let store = Vec::new();\n    let v = store.get(0);\n}\n";
+        assert_eq!(
+            rules_of(src, &[Rule::MissingTtlBump]),
+            Vec::<(&'static str, usize)>::new()
+        );
+    }
+
+    #[test]
+    fn extend_ttl_on_a_local_handle_satisfies_the_ttl_check() {
+        let src = "fn read(env: Env) {\n    let store = env.storage().persistent();\n    let v = store.get(&k);\n    store.extend_ttl(&k, 1, 1);\n}\n";
+        assert_eq!(
+            rules_of(src, &[Rule::MissingTtlBump]),
+            Vec::<(&'static str, usize)>::new()
         );
     }
 
